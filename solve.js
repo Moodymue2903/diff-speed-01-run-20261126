@@ -1,6 +1,7 @@
-// Faster drop-in for makefun-diff 1.0.0 (diff-speed-01-run-20261126), v3.
+// Faster drop-in for makefun-diff 1.0.0 (diff-speed-01-run-20261126), v4.
 //
-// v1 plus the cone restriction, from the design in diff-speed-design.md:
+// v3 with the cone search + backtrack moved into WebAssembly. Everything else
+// is v3 unchanged:
 //  - lines are interned to integer ids once per case (shared id space for old/new),
 //    so every line comparison in the search is one integer compare; interning is
 //    no-concat (raw split('\n') parts are the map keys; the one possible bare last
@@ -10,21 +11,26 @@
 //    lines occurring exactly once in each text, aligned by longest increasing
 //    subsequence of new positions; per-segment Myers D summed — the concatenation
 //    is a valid edit script, so Dub >= D by construction);
-//  - Myers's greedy search runs on Int32Array V-vectors inside the cone
-//    d + |k - k*| <= Dub only (k* = n - m), with correct parity rounding, which
-//    visits ~half the cells of the full triangle; V values inside the cone are
-//    identical to the unpruned ones, so the forward-greedy path is preserved
-//    exactly (same furthest-into-old choice, deletion on a tie, no move past
-//    either end, no edge pruning);
+//  - Myers's greedy search runs inside the cone d + |k - k*| <= Dub only
+//    (k* = n - m), with correct parity rounding, which visits ~half the cells
+//    of the full triangle; V values inside the cone are identical to the
+//    unpruned ones, so the forward-greedy path is preserved exactly (same
+//    furthest-into-old choice, deletion on a tie, no move past either end,
+//    no edge pruning) — now executed by the embedded WebAssembly core
+//    (search.ts, AssemblyScript), which replicates v3's searchRuns exactly;
 //  - the edit script is rebuilt by walking the stored V history back from (n, m),
 //    re-applying the reference's own choice at each step (V-derived snake
-//    endpoints, never a line-equality walk-back);
+//    endpoints, never a line-equality walk-back) — also in WebAssembly;
 //  - if the cone search ever fails to reach the end (possible only if Dub < D,
-//    i.e. an estimator bug), the full triangle is re-run automatically — exact,
-//    still faster than the reference;
+//    i.e. an estimator bug), the full triangle is re-run automatically in JS
+//    (v3's searchRuns with B = Infinity) — exact, still faster than the
+//    reference;
 //  - the patch is then built by the reference's own hunk rules.
 //
 // Nothing is cached from one case to the next: every run() call interns afresh.
+// The WebAssembly module is compiled and instantiated once at module load;
+// that is code loading, not per-case caching. Its buffers are scratch, fully
+// overwritten on every call.
 
 const FORMAT = 'makefun-diff/1';
 const CONTEXT = 3;
@@ -48,6 +54,48 @@ const DEFAULT_LAYOUT = 'rows';
 // full triangle whenever it fails to reach the end.
 const SEG_VALVE = 4096; // a segment with n + m above this contributes n + m
 const FLAT_MAX_ENTRIES = 64 * 1024 * 1024; // flat history above this: use rows
+
+// ---- WebAssembly cone search (v4) ----
+// The search core (search.ts, AssemblyScript) compiled to WebAssembly and
+// embedded here as base64, so solve.js stays one self-contained module: no
+// separate .wasm file, no fetch, no network at run time. Compiled and
+// instantiated once at module load, synchronously.
+const WASM_B64 = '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';
+const WASM = new WebAssembly.Instance(
+  new WebAssembly.Module(Buffer.from(WASM_B64, 'base64')),
+  {
+    env: {
+      abort() {
+        throw new Error('makefun-diff: the WebAssembly search aborted');
+      },
+    },
+  },
+).exports;
+
+/**
+ * The runs of the edit script of a into b (both Int32Array views of the middle
+ * region, after the common prefix/suffix trim) via the WebAssembly cone
+ * search: { runs, D }, or null when no path lies within the cone
+ * d + |k - k*| <= B (possible only if B < D). a and b are copied into WASM
+ * memory — the WASM input buffers are scratch, fully overwritten on every
+ * call — and the runs are copied out immediately after the call returns.
+ */
+function searchRunsWasm(a, b, B) {
+  const n = a.length;
+  const m = b.length;
+  const mem = () => WASM.memory.buffer;
+  const pa = WASM.allocInput(0, Math.max(1, n));
+  new Int32Array(mem(), pa, n).set(a);
+  const pb = WASM.allocInput(1, Math.max(1, m));
+  new Int32Array(mem(), pb, m).set(b);
+  const D = WASM.search(n, m, B);
+  if (D < 0) return null;
+  const len = WASM.getRunsLen();
+  const raw = new Int32Array(mem(), WASM.getRunsPtr(), len * 2);
+  const runs = new Array(len);
+  for (let i = 0; i < len; i++) runs[i] = { kind: raw[2 * i], count: raw[2 * i + 1] };
+  return { runs, D };
+}
 
 /**
  * A text's lines as integer ids, interned in `map` (shared by the case's two
@@ -456,9 +504,11 @@ export function runWith(input, opts = {}) {
   else if (typeof opts.bound === 'number') Dub = opts.bound;
   else Dub = anchorBound(sa, sb, scr);
 
-  let res = searchRuns(sa, sb, Dub, layout);
+  let res = searchRunsWasm(sa, sb, Dub);
   let usedFallback = false;
   if (res === null) {
+    // Cone search failed (possible only if Dub < D, i.e. an estimator bug):
+    // the full triangle in JS is exact and still faster than the reference.
     res = searchRuns(sa, sb, Infinity, 'rows');
     usedFallback = true;
     if (res === null) throw new Error('makefun-diff: the search ended without reaching both ends');
